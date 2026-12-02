@@ -243,10 +243,78 @@ document.addEventListener('DOMContentLoaded', async() => {
         }
     }
 
+    // ---------- Progress modal ----------
+    const formatSecs = (s) => {
+        let m = Math.floor(s / 60);
+        let sec = Math.floor(s % 60);
+        return `${m}:${sec.toString().padStart(2, '0')}`;
+    };
+
+    async function showProgressModal(modalTitle) {
+        let modalHeader = '<div class="modal-header"><h5 class="modal-title">' + modalTitle + '</h5></div>';
+        const modalContent = `<div class="modal-body">
+                                <div class="text-secondary small mb-1" id="progressStage">Starting…</div>
+                                <div class="progress mb-1" style="height: 1.1rem;">
+                                    <div id="progressBar" class="progress-bar progress-bar-striped progress-bar-animated bg-secondary" role="progressbar" style="width: 100%;">0%</div>
+                                </div>
+                                <div class="d-flex justify-content-between small text-secondary">
+                                    <span id="progressDetail">&nbsp;</span>
+                                    <span>Elapsed: <span id="progressElapsed">0:00</span></span>
+                                </div>
+                                <div id="progressLog" class="small text-muted text-truncate mt-1" style="font-family: monospace; font-size: 0.7rem;">&nbsp;</div>
+                              </div>`;
+        siteModalInstance.setContent(modalHeader + modalContent);
+        await new Promise((resolve, reject) => setTimeout(resolve, 100));
+        siteModalInstance.show();
+    }
+
+    function setProgressStage(text) {
+        let el = document.querySelector('#progressStage');
+        if (el) el.textContent = text;
+    }
+
+    // ratio = null -> indeterminate (striped, full width)
+    function setProgressRatio(ratio) {
+        let bar = document.querySelector('#progressBar');
+        if (!bar) return;
+        if (ratio === null) {
+            bar.style.width = '100%';
+            bar.textContent = '';
+            return;
+        }
+        let pct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
+        bar.classList.remove('bg-secondary');
+        bar.style.width = `${pct}%`;
+        bar.textContent = `${pct}%`;
+    }
+
+    function setProgressDetail(text) {
+        let el = document.querySelector('#progressDetail');
+        if (el) el.textContent = text;
+    }
+
+    function setProgressLog(text) {
+        let el = document.querySelector('#progressLog');
+        if (el) el.textContent = text;
+    }
+
+    let outputObjectURL = null;
+    let isRendering = false;
+
     async function generateGIF(renderGIFEle) {
+        let ffmpeg = null;
+        let elapsedTimer = null;
+        const startedAt = Date.now();
         try {
-            let status = await showLoadingSignal('Rendering GIF');
-            console.log(status);
+            await showProgressModal('Rendering GIF');
+            elapsedTimer = setInterval(() => {
+                let el = document.querySelector('#progressElapsed');
+                if (el) el.textContent = formatSecs((Date.now() - startedAt) / 1000);
+            }, 1000);
+
+            if (!crossOriginIsolated || typeof SharedArrayBuffer === 'undefined') {
+                throw new Error('This page is not cross-origin isolated, so SharedArrayBuffer is unavailable and FFmpeg cannot start. The server must send the headers "Cross-Origin-Opener-Policy: same-origin" and "Cross-Origin-Embedder-Policy: require-corp".');
+            }
 
             if(renderGIFEle.children.length > 1) {
             	renderGIFContainer.removeChild(renderGIFContainer.children[0]);
@@ -261,17 +329,57 @@ document.addEventListener('DOMContentLoaded', async() => {
             let outputFileMimeType = 'image/gif';
             let outputFileName = fileName.substr(0, fileName.lastIndexOf('.'));
 
-            //appendDataLog('Initialising FFmpeg.');
-			const ffmpeg = FFmpeg.createFFmpeg({
-				corePath: new URL('js/ffmpeg/ffmpeg-core.js', document.location).href,
-				workerPath: new URL('js/ffmpeg/ffmpeg-core.worker.js', document.location).href,
-				wasmPath: new URL('js/ffmpeg/ffmpeg-core.wasm', document.location).href,
+            let clipStart = parseFloat(startVidPos.value) || 0;
+            let clipEnd = parseFloat(endVidPos.value) || 0;
+            let clipLength = clipEnd - clipStart;
+            if (!(clipLength > 0)) {
+                throw new Error('End position must be greater than start position.');
+            }
+
+            setProgressStage('Loading FFmpeg core…');
+            setProgressRatio(null);
+			ffmpeg = FFmpeg.createFFmpeg({
+				corePath: new URL('assets/js/ffmpeg/ffmpeg-core.js', document.location).href,
+				workerPath: new URL('assets/js/ffmpeg/ffmpeg-core.worker.js', document.location).href,
+				wasmPath: new URL('assets/js/ffmpeg/ffmpeg-core.wasm', document.location).href,
 				log: true
 			});
-			await ffmpeg.load();
-			
+
+            // Progress is computed from FFmpeg's own "frame= ... time=" log lines,
+            // measured against the trimmed clip length (not the full video length).
+            ffmpeg.setLogger(({ type, message }) => {
+                if (!message) return;
+                setProgressLog(message);
+                let t = message.match(/time=\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+                if (t) {
+                    let secs = parseInt(t[1]) * 3600 + parseInt(t[2]) * 60 + parseFloat(t[3]);
+                    setProgressRatio(secs / clipLength);
+                    let f = message.match(/frame=\s*(\d+)/);
+                    let frameStr = f ? `Frame ${f[1]} · ` : '';
+                    setProgressDetail(`${frameStr}${secs.toFixed(1)}s / ${clipLength.toFixed(1)}s`);
+                }
+            });
+
+            // ffmpeg.wasm 0.11 load() never settles if a core file fails to load,
+            // so cap the wait instead of hanging forever.
+            const loadTimeoutSecs = 60;
+            let loadTimer = null;
+            try {
+                await Promise.race([
+                    ffmpeg.load(),
+                    new Promise((resolve, reject) => {
+                        loadTimer = setTimeout(() => reject(new Error(`FFmpeg core did not load within ${loadTimeoutSecs}s. Check that assets/js/ffmpeg/ffmpeg-core.js, ffmpeg-core.wasm and ffmpeg-core.worker.js are reachable.`)), loadTimeoutSecs * 1000);
+                    })
+                ]);
+            } finally {
+                clearTimeout(loadTimer);
+            }
+
+            setProgressStage('Writing video into FFmpeg…');
 			ffmpeg.FS('writeFile', fileName, uInt8Array);
 
+            setProgressStage('Encoding GIF…');
+            setProgressRatio(0);
 			await ffmpeg.run(
 				'-i', 
 				fileName, 
@@ -286,20 +394,26 @@ document.addEventListener('DOMContentLoaded', async() => {
 				`${outputFileName}${outputFileExt}`
 			);
 
-			//appendDataLog('Retrieving output file from virtual files system.');
-			const data = ffmpeg.FS('readFile', `${outputFileName}${outputFileExt}`); // Uint8Array 
+            setProgressRatio(1);
+            setProgressStage('Preparing preview…');
+			const data = ffmpeg.FS('readFile', `${outputFileName}${outputFileExt}`); // Uint8Array
+			if (!data || data.length === 0) {
+				throw new Error('FFmpeg finished but produced an empty GIF. Check the start/end positions.');
+			}
 			let outputFileSize = data.length*byteToKBScale;
 			let outputfileSizeInMB=(outputFileSize/1024).toFixed(2);
 
-			let b64Str = convertBitArrtoB64(data);
-			let encodedData=`data:${outputFileMimeType};base64,${b64Str}`;
-			//appendDataLog('GIF file has been successfully generated.');
+			// Blob URL instead of base64: avoids freezing the page on large GIFs
+			if (outputObjectURL) {
+				URL.revokeObjectURL(outputObjectURL);
+			}
+			outputObjectURL = URL.createObjectURL(new Blob([data], { type: outputFileMimeType }));
 
 			saveOutputBtn.disabled=false;
-			saveOutputBtn.value=encodedData;
+			saveOutputBtn.value=outputObjectURL;
             saveOutputBtn.removeAttribute('hidden');
 
-			_img = await loadImage(encodedData);
+			_img = await loadImage(outputObjectURL);
 			let imgH=_img.naturalHeight;
 		    let imgW=_img.naturalWidth;
 		    _img['style']['width']=`${imgW}px`;
@@ -322,15 +436,25 @@ document.addEventListener('DOMContentLoaded', async() => {
 		    await new Promise((resolve, reject) => setTimeout(resolve, 50));
 			ffmpeg.FS('unlink', `${outputFileName}${outputFileExt}`);
 			await new Promise((resolve, reject) => setTimeout(resolve, 50));
-			ffmpeg.exit();
-            
-            await new Promise((resolve, reject) => setTimeout(resolve, 100));
-            siteModalInstance.hide();
-            await new Promise((resolve, reject) => setTimeout(resolve, 100));
-            return await Promise.resolve('success');
+
+            return 'success';
         } catch (err) {
             errorDisplay.innerHTML = `<span class='emoji'>⚠</span> ERROR: ${err.message}`;
             console.log(err);
+            return 'error';
+        } finally {
+            // Always close the modal and release FFmpeg, success or failure
+            if (elapsedTimer) clearInterval(elapsedTimer);
+            if (ffmpeg) {
+                try {
+                    if (ffmpeg.isLoaded()) ffmpeg.exit();
+                } catch (exitErr) {
+                    console.log(exitErr);
+                }
+            }
+            await new Promise((resolve, reject) => setTimeout(resolve, 100));
+            siteModalInstance.hide();
+            await new Promise((resolve, reject) => setTimeout(resolve, 100));
         }
     }
 
@@ -392,11 +516,17 @@ document.addEventListener('DOMContentLoaded', async() => {
     }
 
     runBtn.addEventListener('click', async(e) => {
+        if (isRendering) return; // ignore extra clicks while a GIF is rendering
+        isRendering = true;
+        runBtn.disabled = true;
         try {
-        	renderGIF();
+        	await renderGIF();
         } catch (err) {
             errorDisplay.innerHTML = `<span class='emoji'>⚠</span> ERROR: ${err.message}`;
             console.log(err);
+        } finally {
+            isRendering = false;
+            runBtn.disabled = false;
         }
     });
 	
